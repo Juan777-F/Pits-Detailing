@@ -2,10 +2,108 @@ document.addEventListener('DOMContentLoaded', function () {
   const sidebar = document.getElementById('sidebar');
   const menuToggle = document.querySelector('.menu-toggle');
   const modalBackdrop = document.getElementById('modal-backdrop');
-  const notificationPanel = document.getElementById('notification-panel');
-  const notificationButton = document.querySelector('.notification-button');
   const searchInput = document.getElementById('global-search');
   const currencyInputs = document.querySelectorAll('[data-currency-input]');
+  const serviceSelect = document.getElementById('job-service');
+  const totalInput = document.getElementById('job-total');
+
+  function showToast(message, type, title) {
+    let container = document.getElementById('toast-container');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'toast-container';
+      container.setAttribute('aria-live', 'assertive');
+      container.setAttribute('aria-atomic', 'true');
+      document.body.appendChild(container);
+    }
+    const toastType = type === 'error' || type === 'danger' ? 'error' : 'success';
+    const defaultTitle = toastType === 'error' ? 'No se pudo completar' : 'Operación exitosa';
+    const icon = toastType === 'error'
+      ? '<i class="fa-solid fa-circle-exclamation"></i>'
+      : '<i class="fa-solid fa-circle-check"></i>';
+    const toast = document.createElement('div');
+    toast.className = 'toast ' + toastType;
+    toast.setAttribute('role', toastType === 'error' ? 'alert' : 'status');
+    toast.innerHTML =
+      '<div class="toast-icon">' + icon + '</div>' +
+      '<div class="toast-copy"><strong>' + (title || defaultTitle) + '</strong><span></span></div>' +
+      '<button class="toast-close" type="button" aria-label="Cerrar aviso"><i class="fa-solid fa-xmark"></i></button>' +
+      '<div class="toast-progress"></div>';
+    toast.querySelector('.toast-copy span').textContent = message;
+    container.appendChild(toast);
+    const removeToast = function () {
+      if (toast.classList.contains('toast-leaving')) return;
+      toast.classList.add('toast-leaving');
+      window.setTimeout(function () { toast.remove(); }, 260);
+    };
+    toast.querySelector('.toast-close').addEventListener('click', removeToast);
+    window.setTimeout(function () {
+      removeToast();
+    }, 5200);
+  }
+
+  document.querySelectorAll('[data-server-messages] .django-message').forEach(function (message) {
+    const isError = message.classList.contains('error');
+    const lowerMessage = message.textContent.toLocaleLowerCase();
+    let title = isError ? 'Revisa los datos ingresados' : 'Operación completada';
+    if (lowerMessage.includes('registr')) title = 'Registro actualizado';
+    if (lowerMessage.includes('estado')) title = 'Estado actualizado';
+    if (lowerMessage.includes('pago')) title = 'Pago registrado';
+    showToast(message.textContent, isError ? 'error' : 'success', title);
+  });
+  const serverMessages = document.querySelector('[data-server-messages]');
+  if (serverMessages) serverMessages.remove();
+
+  if (serviceSelect && totalInput) {
+    serviceSelect.addEventListener('change', function () {
+      const selected = serviceSelect.options[serviceSelect.selectedIndex];
+      const price = selected ? selected.dataset.price : '';
+      if (price) {
+        totalInput.value = price.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+      }
+    });
+  }
+
+  document.querySelectorAll('#quick-form, .inline-form, .payment-action').forEach(function (form) {
+    form.addEventListener('submit', function (event) {
+      if (!form.matches('#quick-form, .inline-form, .payment-action')) return;
+      event.preventDefault();
+      const submitButton = form.querySelector('button[type="submit"]');
+      if (submitButton) submitButton.disabled = true;
+      const data = new FormData(form);
+      fetch(form.action, {
+        method: 'POST',
+        body: data,
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      })
+        .then(function (response) {
+          return response.json().catch(function () {
+            throw new Error('No se pudo procesar la solicitud.');
+          }).then(function (payload) {
+            if (!response.ok) throw new Error(payload.message || 'No se pudo completar la operación.');
+            return payload;
+          });
+        })
+        .then(function (payload) {
+          showToast(payload.message, 'success', payload.title);
+          if (payload.reload) {
+            window.setTimeout(function () { window.location.reload(); }, 700);
+          } else {
+            const statusSelect = form.querySelector('select[name="status"]');
+            if (statusSelect) {
+              const pill = form.closest('.jornada-item').querySelector('.state-pill');
+              if (pill) pill.textContent = statusSelect.options[statusSelect.selectedIndex].text;
+            }
+          }
+        })
+        .catch(function (error) {
+          showToast(error.message, 'error');
+        })
+        .finally(function () {
+          if (submitButton) submitButton.disabled = false;
+        });
+    });
+  });
   const startupOverlay = document.querySelector('[data-startup-overlay]');
 
   currencyInputs.forEach(function (input) {
@@ -91,9 +189,6 @@ document.addEventListener('DOMContentLoaded', function () {
         setModalOpen(false);
       } else {
         element.hidden = true;
-        if (element === notificationPanel && notificationButton) {
-          notificationButton.setAttribute('aria-expanded', 'false');
-        }
       }
     });
   });
@@ -107,19 +202,9 @@ document.addEventListener('DOMContentLoaded', function () {
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape') {
       setModalOpen(false);
-      if (notificationPanel) notificationPanel.hidden = true;
       if (sidebar) sidebar.classList.remove('open');
     }
   });
-
-  if (notificationButton && notificationPanel) {
-    notificationPanel.hidden = true;
-    notificationButton.setAttribute('aria-expanded', 'false');
-    notificationButton.addEventListener('click', function () {
-      notificationPanel.hidden = !notificationPanel.hidden;
-      notificationButton.setAttribute('aria-expanded', String(!notificationPanel.hidden));
-    });
-  }
 
   if (searchInput) {
     searchInput.addEventListener('input', function () {

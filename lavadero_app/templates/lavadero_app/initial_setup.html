@@ -28,6 +28,8 @@
         {% endif %}
         <form class="login-form setup-form" method="post">
           {% csrf_token %}
+          <label for="setup-token">Clave temporal de configuración</label>
+          <input id="setup-token" name="setup_token" type="password" autocomplete="off" required />
           <label for="first-name">Nombre</label>
           <input id="first-name" name="first_name" type="text" maxlength="150" autocomplete="name" required autofocus />
           <label for="setup-username">Usuario</label>

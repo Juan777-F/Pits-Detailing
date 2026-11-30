@@ -3,7 +3,7 @@ from decimal import Decimal
 from django.db.models import DecimalField, F, Sum, Value
 from django.db.models.functions import Coalesce
 
-from .models import WashJob
+from .models import Service, WashJob
 
 
 def lavadero_context(request):
@@ -21,4 +21,7 @@ def lavadero_context(request):
         .filter(total__gt=F('amount_paid'))
         .count()
     )
-    return {'pending_payment_count': pending_count}
+    return {
+        'pending_payment_count': pending_count,
+        'offered_services': Service.objects.filter(is_active=True),
+    }

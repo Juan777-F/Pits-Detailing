@@ -1,10 +1,13 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
-from .models import Payment, WashJob
+from .models import LoginAttemptBucket, Payment, Service, WashJob
 
 
 class ApplicationWorkflowTests(TestCase):
@@ -48,7 +51,7 @@ class ApplicationWorkflowTests(TestCase):
             'password': 'IncorrectPassword!123',
         })
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'Usuario o contraseña incorrectos.')
+        self.assertContains(response, 'Usuario, contraseña o tipo de cuenta incorrectos.')
         self.assertNotContains(response, 'data-startup-overlay')
 
         response = self.client.post(reverse('login'), {
@@ -66,6 +69,89 @@ class ApplicationWorkflowTests(TestCase):
         self.assertContains(dashboard, 'data-startup-overlay')
         next_dashboard = self.client.get(reverse('admin_dashboard'))
         self.assertNotContains(next_dashboard, 'data-startup-overlay')
+
+    @override_settings(
+        LOGIN_RATE_LIMIT_MAX_ATTEMPTS=2,
+        LOGIN_RATE_LIMIT_WINDOW_SECONDS=900,
+        LOGIN_RATE_LIMIT_LOCKOUT_SECONDS=900,
+    )
+    def test_login_throttles_repeated_failures_and_allows_login_after_lock_expires(self):
+        for _ in range(2):
+            response = self.client.post(reverse('login'), {
+                'role': 'admin',
+                'username': self.admin.username,
+                'password': 'IncorrectPassword!123',
+            }, REMOTE_ADDR='192.0.2.10')
+            self.assertContains(response, 'Usuario, contraseña o tipo de cuenta incorrectos.')
+
+        response = self.client.post(reverse('login'), {
+            'role': 'admin',
+            'username': self.admin.username,
+            'password': 'SecureAdminPass!934',
+        }, REMOTE_ADDR='192.0.2.10')
+        self.assertContains(response, 'Demasiados intentos fallidos.')
+        self.assertNotIn('_auth_user_id', self.client.session)
+
+        buckets = list(LoginAttemptBucket.objects.all())
+        self.assertEqual(len(buckets), 2)
+        self.assertTrue(all('admin-test' not in bucket.key for bucket in buckets))
+        self.assertTrue(all('192.0.2.10' not in bucket.key for bucket in buckets))
+
+        LoginAttemptBucket.objects.all().update(locked_until=timezone.now() - timedelta(seconds=1))
+        response = self.client.post(reverse('login'), {
+            'role': 'admin',
+            'username': self.admin.username,
+            'password': 'SecureAdminPass!934',
+        }, REMOTE_ADDR='192.0.2.10')
+        self.assertRedirects(response, reverse('admin_dashboard'), fetch_redirect_response=False)
+        self.assertIn('_auth_user_id', self.client.session)
+
+    @override_settings(
+        LOGIN_RATE_LIMIT_MAX_ATTEMPTS=2,
+        LOGIN_RATE_LIMIT_WINDOW_SECONDS=900,
+        LOGIN_RATE_LIMIT_LOCKOUT_SECONDS=900,
+    )
+    def test_login_throttle_also_limits_password_spraying_from_one_ip(self):
+        for username in (self.admin.username, self.employee.username):
+            response = self.client.post(reverse('login'), {
+                'role': 'admin',
+                'username': username,
+                'password': 'IncorrectPassword!123',
+            }, REMOTE_ADDR='192.0.2.11')
+            self.assertContains(response, 'Usuario, contraseña o tipo de cuenta incorrectos.')
+
+        response = self.client.post(reverse('login'), {
+            'role': 'empleado',
+            'username': self.employee.username,
+            'password': 'SecureEmployeePass!934',
+        }, REMOTE_ADDR='192.0.2.11')
+        self.assertContains(response, 'Demasiados intentos fallidos.')
+        self.assertNotIn('_auth_user_id', self.client.session)
+
+    def test_logout_clears_operational_messages_before_returning_to_login(self):
+        self.login_as('admin')
+        job = WashJob.objects.create(
+            plate='MSG123',
+            vehicle_type='Automóvil',
+            vehicle_model='Vehículo de prueba',
+            customer_name='Cliente de prueba',
+            service_name='Lavado general',
+            total='50000',
+            created_by=self.admin,
+        )
+        self.client.post(reverse('job_status', args=[job.id]), {
+            'status': WashJob.Status.IN_PROGRESS,
+        })
+
+        logout_response = self.client.post(reverse('logout'))
+        self.assertRedirects(
+            logout_response,
+            reverse('login'),
+            fetch_redirect_response=False,
+        )
+        login_response = self.client.get(reverse('login'))
+        self.assertNotContains(login_response, 'MSG123')
+        self.assertNotContains(login_response, 'Sesión cerrada correctamente')
 
     def test_role_permissions_and_employee_creation(self):
         self.login_as('employee')
@@ -98,6 +184,8 @@ class ApplicationWorkflowTests(TestCase):
         dashboard = self.client.get(reverse('admin_dashboard'))
         self.assertEqual(dashboard.content.count(b'data-open-modal'), 1)
         self.assertNotContains(dashboard, 'quick-add-btn')
+        self.assertNotContains(dashboard, 'notification-button')
+        self.assertNotContains(dashboard, 'notification-panel')
         for route_name in (
             'admin_dashboard',
             'jornada',
@@ -159,6 +247,10 @@ class ApplicationWorkflowTests(TestCase):
 
     def test_vehicle_status_and_payment_are_persisted(self):
         self.login_as('employee')
+        Service.objects.get_or_create(
+            name='Lavado general',
+            defaults={'default_price': '35000', 'is_active': True},
+        )
         response = self.client.post(reverse('job_create'), {
             'plate': 'abc-123',
             'vehicle_type': 'Automóvil',
@@ -187,6 +279,35 @@ class ApplicationWorkflowTests(TestCase):
         self.assertEqual(payment.registered_by, self.employee)
         self.assertEqual(job.balance, 0)
 
+    def test_service_catalog_and_ajax_actions_return_messages(self):
+        self.login_as('employee')
+        service = Service.objects.create(name='Lavado técnico', default_price='60000', is_active=True)
+        response = self.client.post(reverse('job_create'), {
+            'plate': 'AJX123',
+            'vehicle_type': 'Automóvil',
+            'vehicle_model': 'Mazda 3',
+            'customer_name': 'Cliente AJAX',
+            'service_name': service.name,
+            'total': '60.000',
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['ok'])
+        self.assertIn('se registró correctamente', response.json()['message'])
+
+        job = WashJob.objects.get(plate='AJX123')
+        response = self.client.post(reverse('job_status', args=[job.id]), {
+            'status': WashJob.Status.COMPLETED,
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('cambió a Terminado', response.json()['message'])
+
+        response = self.client.post(reverse('payment_create', args=[job.id]), {
+            'method': 'cash',
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['ok'])
+        self.assertIn('Pago registrado correctamente', response.json()['message'])
+
     def test_payment_cannot_exceed_or_duplicate_a_paid_balance(self):
         self.login_as('admin')
         job = WashJob.objects.create(
@@ -211,11 +332,20 @@ class ApplicationWorkflowTests(TestCase):
 
 
 class FirstAdminSetupTests(TestCase):
+    def test_setup_is_unavailable_without_a_secret_token(self):
+        response = self.client.get(reverse('initial_admin_setup'))
+        self.assertEqual(response.status_code, 404)
+
+        login_response = self.client.get(reverse('login'))
+        self.assertNotContains(login_response, 'Configurar la primera cuenta de administrador')
+
+    @override_settings(INITIAL_ADMIN_SETUP_TOKEN='test-only-bootstrap-secret-123')
     def test_setup_creates_and_secures_the_first_admin_account(self):
         setup_url = reverse('initial_admin_setup')
         self.assertEqual(self.client.get(setup_url).status_code, 200)
 
         response = self.client.post(setup_url, {
+            'setup_token': 'test-only-bootstrap-secret-123',
             'first_name': 'Pits Admin',
             'username': 'piets-admin',
             'password': 'UniqueFirstAdminPassword!937',
@@ -225,3 +355,14 @@ class FirstAdminSetupTests(TestCase):
         self.assertTrue(admin.is_staff)
         self.assertTrue(admin.is_superuser)
         self.assertTrue(self.client.get(setup_url).url.startswith(reverse('login')))
+
+    @override_settings(INITIAL_ADMIN_SETUP_TOKEN='test-only-bootstrap-secret-123')
+    def test_setup_rejects_an_invalid_bootstrap_token(self):
+        response = self.client.post(reverse('initial_admin_setup'), {
+            'setup_token': 'incorrect-token',
+            'first_name': 'Unauthorized',
+            'username': 'unauthorized-admin',
+            'password': 'UniqueFirstAdminPassword!937',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(get_user_model().objects.filter(username='unauthorized-admin').exists())

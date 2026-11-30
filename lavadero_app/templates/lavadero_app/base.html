@@ -87,11 +87,6 @@
               <input id="global-search" type="search" placeholder="Buscar vehículo, cliente o servicio" />
             </label>
 
-            <button class="icon-button notification-button" type="button" aria-label="Notificaciones">
-              <i class="fa-solid fa-bell"></i>
-              {% if pending_payment_count %}<span class="badge-dot">{{ pending_payment_count }}</span>{% endif %}
-            </button>
-
             <button class="profile-button" type="button" onclick="location.href='{% url 'perfil' %}'">
               <span class="avatar small">{{ request.user.first_name|default:request.user.username|slice:":1"|upper }}</span>
               <span class="profile-text">
@@ -104,7 +99,7 @@
 
         <main class="content-area">
           {% if messages %}
-            <div class="django-messages" role="status">
+            <div class="django-messages" data-server-messages>
               {% for message in messages %}<p class="django-message {{ message.tags }}">{{ message }}</p>{% endfor %}
             </div>
           {% endif %}
@@ -112,19 +107,6 @@
         </main>
       </div>
     </div>
-
-    <aside class="notification-panel" id="notification-panel" aria-live="polite">
-      <div class="panel-header">
-        <h3>Notificaciones</h3>
-        <button type="button" class="close-panel" data-close="notification-panel">×</button>
-      </div>
-      {% if pending_payment_count %}
-        <p><strong>{{ pending_payment_count }}</strong> servicios tienen saldo pendiente.</p>
-        <a class="button secondary" href="{% url 'pagos' %}">Revisar pagos</a>
-      {% else %}
-        <p>No tienes pagos pendientes por revisar.</p>
-      {% endif %}
-    </aside>
 
     <div class="modal-backdrop" id="modal-backdrop" hidden>
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -159,7 +141,12 @@
           </div>
           <div class="field-group">
             <label for="job-service">Servicio</label>
-            <input id="job-service" name="service_name" type="text" maxlength="120" placeholder="Ej. Lavado general" required />
+            <select id="job-service" name="service_name" required>
+              <option value="">Selecciona un servicio</option>
+              {% for service in offered_services %}
+                <option value="{{ service.name }}" data-price="{{ service.default_price|floatformat:0 }}">{{ service.name }}</option>
+              {% endfor %}
+            </select>
           </div>
           <div class="field-group">
             <label for="job-total">Valor del servicio (COP)</label>

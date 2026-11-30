@@ -1,3 +1,5 @@
+import hmac
+import hashlib
 import re
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -8,13 +10,17 @@ from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.conf import settings
+from django.db import IntegrityError
 from django.db import transaction
 from django.db.models import Sum
 from django.db.models.functions import TruncDate
+from django.http import JsonResponse
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
-from .models import Payment, WashJob
+from .models import LoginAttemptBucket, Payment, Service, WashJob
 
 
 def is_admin(user):
@@ -47,6 +53,82 @@ def money(value):
 def local_time(value):
     formatted = timezone.localtime(value).strftime('%I:%M %p').lower()
     return formatted.lstrip('0').replace('am', 'a.m.').replace('pm', 'p.m.')
+
+
+def is_ajax(request):
+    return request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+
+
+def login_attempt_keys(username, remote_addr):
+    secret = settings.SECRET_KEY.encode('utf-8')
+    values = (
+        f'username:{username.strip().casefold()}',
+        f'ip:{remote_addr or "unknown"}',
+    )
+    return [
+        hmac.new(secret, value.encode('utf-8'), hashlib.sha256).hexdigest()
+        for value in values
+    ]
+
+
+def login_attempt_is_blocked(keys, now):
+    blocked = False
+    for bucket in LoginAttemptBucket.objects.filter(key__in=keys):
+        if bucket.locked_until and bucket.locked_until > now:
+            blocked = True
+            continue
+        window_expired = (
+            now - bucket.window_started_at
+        ).total_seconds() >= settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS
+        lock_expired = bucket.locked_until and bucket.locked_until <= now
+        if window_expired or lock_expired:
+            bucket.failed_attempts = 0
+            bucket.locked_until = None
+            bucket.window_started_at = now
+            bucket.save(update_fields=[
+                'failed_attempts',
+                'locked_until',
+                'window_started_at',
+                'updated_at',
+            ])
+    return blocked
+
+
+def record_failed_login(keys, now):
+    retention_seconds = max(
+        settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        settings.LOGIN_RATE_LIMIT_LOCKOUT_SECONDS,
+    ) + 3600
+    LoginAttemptBucket.objects.filter(
+        updated_at__lt=now - timedelta(seconds=retention_seconds),
+    ).delete()
+
+    max_attempts = settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS
+    lockout_until = now + timedelta(seconds=settings.LOGIN_RATE_LIMIT_LOCKOUT_SECONDS)
+    for key in keys:
+        with transaction.atomic():
+            bucket, _ = LoginAttemptBucket.objects.get_or_create(
+                key=key,
+                defaults={'window_started_at': now},
+            )
+            bucket = LoginAttemptBucket.objects.select_for_update().get(pk=bucket.pk)
+            if (now - bucket.window_started_at).total_seconds() >= settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+                bucket.failed_attempts = 0
+                bucket.window_started_at = now
+                bucket.locked_until = None
+            bucket.failed_attempts += 1
+            if bucket.failed_attempts >= max_attempts:
+                bucket.locked_until = lockout_until
+            bucket.save(update_fields=[
+                'failed_attempts',
+                'window_started_at',
+                'locked_until',
+                'updated_at',
+            ])
+
+
+def clear_login_attempts(keys):
+    LoginAttemptBucket.objects.filter(key__in=keys).delete()
 
 
 def parse_cop_amount(value):
@@ -113,9 +195,16 @@ def landing_view(request):
 
 def initial_admin_setup_view(request):
     User = get_user_model()
+    setup_token = settings.INITIAL_ADMIN_SETUP_TOKEN
+    if not setup_token:
+        raise Http404
     if User.objects.filter(is_staff=True).exists():
         return redirect('login')
     if request.method == 'POST':
+        submitted_token = request.POST.get('setup_token', '')
+        if not hmac.compare_digest(submitted_token.encode('utf-8'), setup_token.encode('utf-8')):
+            messages.error(request, 'No fue posible autorizar la configuración inicial.')
+            return render(request, 'lavadero_app/initial_setup.html')
         username = request.POST.get('username', '').strip()
         first_name = request.POST.get('first_name', '').strip()
         password = request.POST.get('password', '')
@@ -152,28 +241,40 @@ def login_view(request):
     if request.method == 'POST':
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '')
-        user = authenticate(request, username=username, password=password)
-        if user is None:
-            messages.error(request, 'Usuario o contraseña incorrectos.')
-        elif selected_role == 'admin' and not is_admin(user):
-            messages.error(request, 'Esta cuenta no tiene acceso de administrador.')
-        elif selected_role == 'empleado' and is_admin(user):
-            messages.error(request, 'Selecciona Administrador para esta cuenta.')
+        client_ip = request.META.get(settings.LOGIN_RATE_LIMIT_IP_META, '')
+        attempt_keys = login_attempt_keys(username, client_ip)
+        now = timezone.now()
+        if login_attempt_is_blocked(attempt_keys, now):
+            messages.error(request, 'Demasiados intentos fallidos. Intenta de nuevo más tarde.')
         else:
-            login(request, user)
-            request.session['show_startup_animation'] = True
-            return redirect(panel_url(user))
+            user = authenticate(request, username=username, password=password)
+            valid_role = user and (
+                (selected_role == 'admin' and is_admin(user))
+                or (selected_role == 'empleado' and not is_admin(user))
+            )
+            if not valid_role:
+                record_failed_login(attempt_keys, now)
+                messages.error(request, 'Usuario, contraseña o tipo de cuenta incorrectos.')
+            else:
+                clear_login_attempts(attempt_keys)
+                login(request, user)
+                request.session['show_startup_animation'] = True
+                return redirect(panel_url(user))
     return render(request, 'lavadero_app/login.html', {
         'selected_role': selected_role,
-        'setup_available': not get_user_model().objects.filter(is_staff=True).exists(),
+        'setup_available': (
+            bool(settings.INITIAL_ADMIN_SETUP_TOKEN)
+            and not get_user_model().objects.filter(is_staff=True).exists()
+        ),
     })
 
 
 @login_required
 def logout_view(request):
     if request.method == 'POST':
+        list(messages.get_messages(request))
         logout(request)
-        messages.success(request, 'Sesión cerrada correctamente.')
+        return redirect('login')
     return redirect('landing')
 
 
@@ -205,6 +306,7 @@ def jornada_view(request):
         'jobs': jobs,
         'page': 'jornada',
         'status_choices': WashJob.Status.choices[:3],
+        'offered_services': Service.objects.filter(is_active=True),
     })
 
 
@@ -228,10 +330,19 @@ def job_create_view(request):
         or total.as_tuple().exponent < -2
         or total.adjusted() > 9
     ):
+        if is_ajax(request):
+            return JsonResponse({'ok': False, 'message': 'Completa todos los campos y registra un valor mayor que cero.'}, status=400)
         messages.error(request, 'Completa todos los campos y registra un valor mayor que cero.')
         return redirect('jornada')
     if len(plate) > 10:
+        if is_ajax(request):
+            return JsonResponse({'ok': False, 'message': 'La placa no puede superar 10 caracteres.'}, status=400)
         messages.error(request, 'La placa no puede superar 10 caracteres.')
+        return redirect('jornada')
+    if not Service.objects.filter(name=service_name, is_active=True).exists():
+        if is_ajax(request):
+            return JsonResponse({'ok': False, 'message': 'Selecciona un servicio válido.'}, status=400)
+        messages.error(request, 'Selecciona un servicio válido.')
         return redirect('jornada')
     WashJob.objects.create(
         plate=plate,
@@ -242,6 +353,13 @@ def job_create_view(request):
         total=total,
         created_by=request.user,
     )
+    if is_ajax(request):
+        return JsonResponse({
+            'ok': True,
+            'title': 'Vehículo registrado',
+            'message': f'El vehículo {plate} se registró correctamente.',
+            'reload': True,
+        })
     messages.success(request, f'Servicio de {plate} registrado correctamente.')
     return redirect('jornada')
 
@@ -253,10 +371,18 @@ def job_status_view(request, job_id):
         new_status = request.POST.get('status')
         allowed_statuses = {choice[0] for choice in WashJob.Status.choices[:3]}
         if new_status not in allowed_statuses:
+            if is_ajax(request):
+                return JsonResponse({'ok': False, 'message': 'El estado seleccionado no es válido.'}, status=400)
             messages.error(request, 'El estado seleccionado no es válido.')
         else:
             job.status = new_status
             job.save(update_fields=['status', 'updated_at'])
+            if is_ajax(request):
+                return JsonResponse({
+                    'ok': True,
+                    'title': 'Estado actualizado',
+                    'message': f'El servicio {job.plate} cambió a {job.get_status_display()}.',
+                })
             messages.success(request, f'Estado de {job.plate} actualizado.')
     return redirect('jornada')
 
@@ -314,8 +440,12 @@ def payment_create_view(request, job_id):
         method = request.POST.get('method')
         valid_methods = {choice[0] for choice in Payment.Method.choices}
         if balance <= 0:
+            if is_ajax(request):
+                return JsonResponse({'ok': False, 'message': 'Este servicio ya está pagado.'}, status=400)
             messages.info(request, 'Este servicio ya está pagado.')
         elif method not in valid_methods:
+            if is_ajax(request):
+                return JsonResponse({'ok': False, 'message': 'Selecciona un método de pago válido.'}, status=400)
             messages.error(request, 'Selecciona un método de pago válido.')
         else:
             Payment.objects.create(
@@ -324,6 +454,13 @@ def payment_create_view(request, job_id):
                 method=method,
                 registered_by=request.user,
             )
+            if is_ajax(request):
+                return JsonResponse({
+                    'ok': True,
+                    'title': 'Pago registrado',
+                    'message': f'Pago registrado correctamente: se recibieron {money(balance)} para {job.plate}.',
+                    'reload': True,
+                })
             messages.success(request, f'Pago de {money(balance)} registrado para {job.plate}.')
     return redirect('pagos')
 

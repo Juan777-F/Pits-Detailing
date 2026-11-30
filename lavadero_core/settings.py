@@ -11,6 +11,10 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 from pathlib import Path
+import os
+import secrets
+
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -19,13 +23,27 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-*v1825cn5#ajwmxt#@%*h&h2&rdh(g9=mx947=qc#)hkfrw4jt'
+# Development settings only. Production requires DJANGO_SECRET_KEY in settings_production.
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or secrets.token_urlsafe(50)
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', 'true').strip().lower() in {'1', 'true', 'yes', 'on'}
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = ['NonameDev.pythonanywhere.com', 'localhost', '127.0.0.1']
+
+
+INITIAL_ADMIN_SETUP_TOKEN = os.environ.get('INITIAL_ADMIN_SETUP_TOKEN', '')
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS = int(os.environ.get('LOGIN_RATE_LIMIT_MAX_ATTEMPTS', '5'))
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get('LOGIN_RATE_LIMIT_WINDOW_SECONDS', '900'))
+LOGIN_RATE_LIMIT_LOCKOUT_SECONDS = int(os.environ.get('LOGIN_RATE_LIMIT_LOCKOUT_SECONDS', '900'))
+LOGIN_RATE_LIMIT_IP_META = os.environ.get('LOGIN_RATE_LIMIT_IP_META', 'REMOTE_ADDR').strip()
+if min(
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS,
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+    LOGIN_RATE_LIMIT_LOCKOUT_SECONDS,
+) < 1:
+    raise ImproperlyConfigured('Login rate limit settings must be positive integers.')
+if not LOGIN_RATE_LIMIT_IP_META:
+    raise ImproperlyConfigured('LOGIN_RATE_LIMIT_IP_META cannot be empty.')
 
 
 # Application definition
@@ -118,6 +136,14 @@ USE_TZ = True
 
 STATIC_URL = 'static/'
 STATICFILES_DIRS = [BASE_DIR / 'lavadero_app' / 'static']
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+X_FRAME_OPTIONS = 'DENY'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

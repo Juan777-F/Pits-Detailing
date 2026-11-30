@@ -6,6 +6,42 @@ from django.db import models
 from django.db.models import Sum
 
 
+class Service(models.Model):
+    name = models.CharField(
+        'nombre',
+        max_length=120,
+        unique=True,
+    )
+    default_price = models.DecimalField(
+        'precio sugerido',
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0'),
+        validators=[MinValueValidator(Decimal('0'))],
+    )
+    is_active = models.BooleanField('activo', default=True)
+
+    class Meta:
+        ordering = ['name']
+        verbose_name = 'servicio ofrecido'
+        verbose_name_plural = 'servicios ofrecidos'
+
+    def __str__(self):
+        return self.name
+
+
+class LoginAttemptBucket(models.Model):
+    key = models.CharField('clave de límite', max_length=64, primary_key=True)
+    failed_attempts = models.PositiveIntegerField('intentos fallidos', default=0)
+    window_started_at = models.DateTimeField('inicio de ventana')
+    locked_until = models.DateTimeField('bloqueado hasta', null=True, blank=True)
+    updated_at = models.DateTimeField('última actividad', auto_now=True, db_index=True)
+
+    class Meta:
+        verbose_name = 'límite de inicio de sesión'
+        verbose_name_plural = 'límites de inicio de sesión'
+
+
 class WashJob(models.Model):
     class Status(models.TextChoices):
         PENDING = 'pending', 'Pendiente'

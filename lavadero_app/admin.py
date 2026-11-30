@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Payment, WashJob
+from .models import Payment, Service, WashJob
 
 
 class PaymentInline(admin.TabularInline):
@@ -22,3 +22,10 @@ class PaymentAdmin(admin.ModelAdmin):
     list_display = ('job', 'amount', 'method', 'registered_by', 'created_at')
     list_filter = ('method', 'created_at')
     search_fields = ('job__plate', 'job__customer_name')
+
+
+@admin.register(Service)
+class ServiceAdmin(admin.ModelAdmin):
+    list_display = ('name', 'default_price', 'is_active')
+    list_filter = ('is_active',)
+    search_fields = ('name',)
